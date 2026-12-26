@@ -1,7 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
-import crypto from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 import type {
   CategorySlug,
   ContactMessage,
@@ -13,21 +9,125 @@ import type {
 } from "@/types/store";
 import { SEED_JOURNAL_POSTS, SEED_PRODUCTS } from "./seed-data";
 
-const DATA_DIR = path.join(process.cwd(), "data");
-const DB_PATH = path.join(DATA_DIR, "paila.db");
+interface StatementLike {
+  run(...params: unknown[]): { changes: number | bigint };
+  get(...params: unknown[]): Record<string, unknown> | undefined;
+  all(...params: unknown[]): Record<string, unknown>[];
+}
 
-let dbInstance: DatabaseSync | null = null;
+interface SqliteDbLike {
+  exec(sql: string): void;
+  prepare(sql: string): StatementLike;
+}
 
-function getDb(): DatabaseSync {
-  if (dbInstance) return dbInstance;
+interface MemoryStore {
+  products: Product[];
+  orders: Order[];
+  newsletter: NewsletterSubscriber[];
+  messages: ContactMessage[];
+  journal: JournalPost[];
+}
 
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+function makeId(prefix: string): string {
+  const uuid =
+    typeof globalThis.crypto?.randomUUID === "function"
+      ? globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+      : Math.random().toString(36).slice(2, 14);
+  return `${prefix}_${uuid}`;
+}
+
+function buildSeedMemoryStore(): MemoryStore {
+  const baseDate = new Date("2026-11-01T08:00:00Z").getTime();
+  return {
+    products: SEED_PRODUCTS.map((p, idx) => ({
+      ...p,
+      id: `prod_${idx + 1}`,
+      createdAt: new Date(baseDate + idx * 86400000).toISOString(),
+    })),
+    orders: [],
+    newsletter: [],
+    messages: [],
+    journal: SEED_JOURNAL_POSTS.map((post, idx) => ({
+      ...post,
+      id: `post_${idx + 1}`,
+    })),
+  };
+}
+
+// Keep memory fallback across warm Worker isolate invocations
+const globalStore = globalThis as unknown as {
+  __pailaMemoryStore?: MemoryStore;
+  __pailaSqliteDb?: SqliteDbLike | null;
+  __pailaSqliteChecked?: boolean;
+};
+
+function getMemoryStore(): MemoryStore {
+  if (!globalStore.__pailaMemoryStore) {
+    globalStore.__pailaMemoryStore = buildSeedMemoryStore();
   }
+  return globalStore.__pailaMemoryStore;
+}
 
-  const db = new DatabaseSync(DB_PATH);
-  db.exec("PRAGMA journal_mode = WAL;");
+/**
+ * Attempts to initialize local Node 22+ SQLite (`node:sqlite`) when running
+ * in a traditional Node.js server with writable disk. On Cloudflare Workers
+ * (`workerd`) or read-only edge runtimes, gracefully returns null and uses
+ * the seeded in-memory store with zero runtime errors.
+ */
+function getSqliteDb(): SqliteDbLike | null {
+  if (globalStore.__pailaSqliteChecked) {
+    return globalStore.__pailaSqliteDb ?? null;
+  }
+  globalStore.__pailaSqliteChecked = true;
 
+  try {
+    const getBuiltin = (
+      process as unknown as {
+        getBuiltinModule?: (id: string) => Record<string, unknown> | undefined;
+      }
+    )?.getBuiltinModule;
+
+    if (typeof getBuiltin !== "function") {
+      globalStore.__pailaSqliteDb = null;
+      return null;
+    }
+
+    const sqliteMod = getBuiltin("node:sqlite") as
+      | { DatabaseSync?: new (location: string) => SqliteDbLike }
+      | undefined;
+    const fsMod = getBuiltin("node:fs") as
+      | {
+          existsSync?: (p: string) => boolean;
+          mkdirSync?: (p: string, opts?: { recursive?: boolean }) => void;
+        }
+      | undefined;
+    const pathMod = getBuiltin("node:path") as
+      | { join?: (...parts: string[]) => string }
+      | undefined;
+
+    if (!sqliteMod?.DatabaseSync || !fsMod?.existsSync || !fsMod?.mkdirSync || !pathMod?.join) {
+      globalStore.__pailaSqliteDb = null;
+      return null;
+    }
+
+    const dataDir = pathMod.join(process.cwd(), "data");
+    const dbPath = pathMod.join(dataDir, "paila.db");
+    if (!fsMod.existsSync(dataDir)) {
+      fsMod.mkdirSync(dataDir, { recursive: true });
+    }
+
+    const db = new sqliteMod.DatabaseSync(dbPath);
+    db.exec("PRAGMA journal_mode = WAL;");
+    initSqliteSchema(db);
+    globalStore.__pailaSqliteDb = db;
+    return db;
+  } catch {
+    globalStore.__pailaSqliteDb = null;
+    return null;
+  }
+}
+
+function initSqliteSchema(db: SqliteDbLike) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS products (
       id TEXT PRIMARY KEY,
@@ -105,12 +205,6 @@ function getDb(): DatabaseSync {
     );
   `);
 
-  seedIfEmpty(db);
-  dbInstance = db;
-  return db;
-}
-
-function seedIfEmpty(db: DatabaseSync) {
   const productCountRow = db
     .prepare("SELECT COUNT(*) as count FROM products")
     .get() as { count: number };
@@ -227,9 +321,12 @@ export interface ProductQueryFilters {
 }
 
 export function getProducts(filters: ProductQueryFilters = {}): Product[] {
-  const db = getDb();
-  const rows = db.prepare("SELECT * FROM products").all() as Record<string, unknown>[];
-  let products = rows.map(rowToProduct);
+  const db = getSqliteDb();
+  let products: Product[] = db
+    ? (db.prepare("SELECT * FROM products").all() as Record<string, unknown>[]).map(
+        rowToProduct
+      )
+    : [...getMemoryStore().products];
 
   if (filters.category && filters.category !== "all") {
     products = products.filter((p) => p.category === filters.category);
@@ -289,18 +386,20 @@ export function getProducts(filters: ProductQueryFilters = {}): Product[] {
 }
 
 export function getProductBySlug(slug: string): Product | null {
-  const db = getDb();
-  const row = db
-    .prepare("SELECT * FROM products WHERE slug = ?")
-    .get(slug) as Record<string, unknown> | undefined;
+  const db = getSqliteDb();
+  if (!db) {
+    return getMemoryStore().products.find((p) => p.slug === slug) ?? null;
+  }
+  const row = db.prepare("SELECT * FROM products WHERE slug = ?").get(slug);
   return row ? rowToProduct(row) : null;
 }
 
 export function getProductById(id: string): Product | null {
-  const db = getDb();
-  const row = db
-    .prepare("SELECT * FROM products WHERE id = ?")
-    .get(id) as Record<string, unknown> | undefined;
+  const db = getSqliteDb();
+  if (!db) {
+    return getMemoryStore().products.find((p) => p.id === id) ?? null;
+  }
+  const row = db.prepare("SELECT * FROM products WHERE id = ?").get(id);
   return row ? rowToProduct(row) : null;
 }
 
@@ -314,9 +413,15 @@ export function getRelatedProducts(product: Product, limit = 3): Product[] {
 export function createProduct(
   input: Omit<Product, "id" | "createdAt">
 ): Product {
-  const db = getDb();
-  const id = `prod_${crypto.randomBytes(6).toString("hex")}`;
+  const id = makeId("prod");
   const createdAt = new Date().toISOString();
+  const db = getSqliteDb();
+
+  if (!db) {
+    const product: Product = { ...input, id, createdAt };
+    getMemoryStore().products.unshift(product);
+    return product;
+  }
 
   db.prepare(`
     INSERT INTO products (
@@ -367,7 +472,13 @@ export function updateProduct(
     specs: patch.specs ? { ...existing.specs, ...patch.specs } : existing.specs,
   };
 
-  const db = getDb();
+  const db = getSqliteDb();
+  if (!db) {
+    const store = getMemoryStore();
+    store.products = store.products.map((p) => (p.id === id ? merged : p));
+    return merged;
+  }
+
   db.prepare(`
     UPDATE products SET
       slug = ?, name = ?, subtitle = ?, category = ?, category_label = ?,
@@ -404,7 +515,13 @@ export function updateProduct(
 }
 
 export function deleteProduct(id: string): boolean {
-  const db = getDb();
+  const db = getSqliteDb();
+  if (!db) {
+    const store = getMemoryStore();
+    const before = store.products.length;
+    store.products = store.products.filter((p) => p.id !== id);
+    return store.products.length < before;
+  }
   const res = db.prepare("DELETE FROM products WHERE id = ?").run(id);
   return Number(res.changes) > 0;
 }
@@ -420,8 +537,7 @@ export function createOrder(input: {
   paymentMethod: Order["paymentMethod"];
   items: OrderItem[];
 }): Order {
-  const db = getDb();
-  const id = `ord_${crypto.randomBytes(6).toString("hex")}`;
+  const id = makeId("ord");
   const orderNumber = `PL-${new Date().getFullYear()}-${Math.floor(
     100000 + Math.random() * 900000
   )}`;
@@ -434,28 +550,53 @@ export function createOrder(input: {
   const createdAt = new Date().toISOString();
   const status: Order["status"] = "pending_confirmation";
 
+  const order: Order = {
+    id,
+    orderNumber,
+    customerName: input.customerName,
+    email: input.email,
+    phone: input.phone,
+    address: input.address,
+    city: input.city,
+    province: input.province,
+    notes: input.notes ?? "",
+    paymentMethod: input.paymentMethod,
+    status,
+    items: input.items,
+    subtotalNpr,
+    shippingNpr,
+    totalNpr,
+    createdAt,
+  };
+
+  const db = getSqliteDb();
+  if (!db) {
+    getMemoryStore().orders.unshift(order);
+    return order;
+  }
+
   db.prepare(`
     INSERT INTO orders (
       id, order_number, customer_name, email, phone, address, city, province,
       notes, payment_method, status, items_json, subtotal_npr, shipping_npr, total_npr, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
-    id,
-    orderNumber,
-    input.customerName,
-    input.email,
-    input.phone,
-    input.address,
-    input.city,
-    input.province,
-    input.notes ?? "",
-    input.paymentMethod,
-    status,
-    JSON.stringify(input.items),
-    subtotalNpr,
-    shippingNpr,
-    totalNpr,
-    createdAt
+    order.id,
+    order.orderNumber,
+    order.customerName,
+    order.email,
+    order.phone,
+    order.address,
+    order.city,
+    order.province,
+    order.notes,
+    order.paymentMethod,
+    order.status,
+    JSON.stringify(order.items),
+    order.subtotalNpr,
+    order.shippingNpr,
+    order.totalNpr,
+    order.createdAt
   );
 
   return getOrderByNumber(orderNumber)!;
@@ -483,18 +624,26 @@ function rowToOrder(row: Record<string, unknown>): Order {
 }
 
 export function getOrderByNumber(orderNumber: string): Order | null {
-  const db = getDb();
+  const db = getSqliteDb();
+  if (!db) {
+    return (
+      getMemoryStore().orders.find((o) => o.orderNumber === orderNumber) ?? null
+    );
+  }
   const row = db
     .prepare("SELECT * FROM orders WHERE order_number = ?")
-    .get(orderNumber) as Record<string, unknown> | undefined;
+    .get(orderNumber);
   return row ? rowToOrder(row) : null;
 }
 
 export function getOrders(): Order[] {
-  const db = getDb();
+  const db = getSqliteDb();
+  if (!db) {
+    return [...getMemoryStore().orders];
+  }
   const rows = db
     .prepare("SELECT * FROM orders ORDER BY created_at DESC")
-    .all() as Record<string, unknown>[];
+    .all();
   return rows.map(rowToOrder);
 }
 
@@ -502,11 +651,25 @@ export function addNewsletterSubscriber(email: string): {
   subscriber: NewsletterSubscriber;
   alreadySubscribed: boolean;
 } {
-  const db = getDb();
   const normalized = email.trim().toLowerCase();
+  const db = getSqliteDb();
+
+  if (!db) {
+    const store = getMemoryStore();
+    const existing = store.newsletter.find((s) => s.email === normalized);
+    if (existing) return { subscriber: existing, alreadySubscribed: true };
+    const sub: NewsletterSubscriber = {
+      id: makeId("sub"),
+      email: normalized,
+      createdAt: new Date().toISOString(),
+    };
+    store.newsletter.unshift(sub);
+    return { subscriber: sub, alreadySubscribed: false };
+  }
+
   const existing = db
     .prepare("SELECT * FROM newsletter_subscribers WHERE email = ?")
-    .get(normalized) as Record<string, unknown> | undefined;
+    .get(normalized);
 
   if (existing) {
     return {
@@ -519,7 +682,7 @@ export function addNewsletterSubscriber(email: string): {
     };
   }
 
-  const id = `sub_${crypto.randomBytes(6).toString("hex")}`;
+  const id = makeId("sub");
   const createdAt = new Date().toISOString();
   db.prepare(
     "INSERT INTO newsletter_subscribers (id, email, created_at) VALUES (?, ?, ?)"
@@ -532,10 +695,13 @@ export function addNewsletterSubscriber(email: string): {
 }
 
 export function getNewsletterSubscribers(): NewsletterSubscriber[] {
-  const db = getDb();
+  const db = getSqliteDb();
+  if (!db) {
+    return [...getMemoryStore().newsletter];
+  }
   const rows = db
     .prepare("SELECT * FROM newsletter_subscribers ORDER BY created_at DESC")
-    .all() as Record<string, unknown>[];
+    .all();
   return rows.map((r) => ({
     id: String(r.id),
     email: String(r.email),
@@ -550,39 +716,46 @@ export function addContactMessage(input: {
   subject: string;
   message: string;
 }): ContactMessage {
-  const db = getDb();
-  const id = `msg_${crypto.randomBytes(6).toString("hex")}`;
-  const createdAt = new Date().toISOString();
-
-  db.prepare(`
-    INSERT INTO contact_messages (id, name, email, phone, subject, message, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    input.name.trim(),
-    input.email.trim(),
-    (input.phone ?? "").trim(),
-    input.subject.trim(),
-    input.message.trim(),
-    createdAt
-  );
-
-  return {
-    id,
+  const saved: ContactMessage = {
+    id: makeId("msg"),
     name: input.name.trim(),
     email: input.email.trim(),
     phone: (input.phone ?? "").trim(),
     subject: input.subject.trim(),
     message: input.message.trim(),
-    createdAt,
+    createdAt: new Date().toISOString(),
   };
+
+  const db = getSqliteDb();
+  if (!db) {
+    getMemoryStore().messages.unshift(saved);
+    return saved;
+  }
+
+  db.prepare(`
+    INSERT INTO contact_messages (id, name, email, phone, subject, message, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    saved.id,
+    saved.name,
+    saved.email,
+    saved.phone,
+    saved.subject,
+    saved.message,
+    saved.createdAt
+  );
+
+  return saved;
 }
 
 export function getContactMessages(): ContactMessage[] {
-  const db = getDb();
+  const db = getSqliteDb();
+  if (!db) {
+    return [...getMemoryStore().messages];
+  }
   const rows = db
     .prepare("SELECT * FROM contact_messages ORDER BY created_at DESC")
-    .all() as Record<string, unknown>[];
+    .all();
   return rows.map((r) => ({
     id: String(r.id),
     name: String(r.name),
@@ -612,17 +785,26 @@ function rowToJournal(row: Record<string, unknown>): JournalPost {
 }
 
 export function getJournalPosts(): JournalPost[] {
-  const db = getDb();
+  const db = getSqliteDb();
+  if (!db) {
+    return [...getMemoryStore().journal].sort(
+      (a, b) =>
+        new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
+    );
+  }
   const rows = db
     .prepare("SELECT * FROM journal_posts ORDER BY published_at DESC")
-    .all() as Record<string, unknown>[];
+    .all();
   return rows.map(rowToJournal);
 }
 
 export function getJournalPostBySlug(slug: string): JournalPost | null {
-  const db = getDb();
+  const db = getSqliteDb();
+  if (!db) {
+    return getMemoryStore().journal.find((j) => j.slug === slug) ?? null;
+  }
   const row = db
     .prepare("SELECT * FROM journal_posts WHERE slug = ?")
-    .get(slug) as Record<string, unknown> | undefined;
+    .get(slug);
   return row ? rowToJournal(row) : null;
 }

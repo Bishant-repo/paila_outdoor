@@ -1,0 +1,98 @@
+@import "tailwindcss";
+
+:root {
+  /* PAILA Editorial Palette — derived from the official पाइLA brand identity */
+  --ivory: #f6f3ec;
+  --ivory-soft: #faf8f4;
+  --stone: #eae3d6;
+  --stone-deep: #dcd2c0;
+  --obsidian: #151412;
+  --charcoal: #262420;
+  --muted-ink: #5e5950;
+  --mountain-gold: #a67c3b;
+  --mountain-gold-light: #c9a363;
+  --mountain-gold-deep: #805c27;
+  --forest: #1f3126;
+  --forest-soft: #2b4133;
+  --border-subtle: rgba(21, 20, 18, 0.1);
+  --border-strong: rgba(21, 20, 18, 0.22);
+
+  --background: var(--ivory);
+  --foreground: var(--obsidian);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-ivory: var(--ivory);
+  --color-ivory-soft: var(--ivory-soft);
+  --color-stone: var(--stone);
+  --color-stone-deep: var(--stone-deep);
+  --color-obsidian: var(--obsidian);
+  --color-charcoal: var(--charcoal);
+  --color-muted-ink: var(--muted-ink);
+  --color-gold: var(--mountain-gold);
+  --color-gold-light: var(--mountain-gold-light);
+  --color-gold-deep: var(--mountain-gold-deep);
+  --color-forest: var(--forest);
+  --color-forest-soft: var(--forest-soft);
+
+  --font-serif: var(--font-cormorant), Georgia, "Times New Roman", serif;
+  --font-sans: var(--font-jakarta), -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--ivory);
+  color: var(--obsidian);
+}
+
+body {
+  background-color: var(--ivory);
+  color: var(--obsidian);
+  font-family: var(--font-sans);
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background-color: rgba(166, 124, 59, 0.22);
+  color: #151412;
+}
+
+/* Subtle editorial paper-stone grain texture for elevated sections */
+.bg-stone-grain {
+  background-color: var(--ivory);
+  background-image: radial-gradient(rgba(21, 20, 18, 0.03) 1px, transparent 0);
+  background-size: 24px 24px;
+}
+
+/* Refined focus outlines for keyboard accessibility */
+:focus-visible {
+  outline: 2px solid var(--mountain-gold);
+  outline-offset: 2px;
+}
+
+/* Hide scrollbars cleanly in horizontal campaign carousels */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
